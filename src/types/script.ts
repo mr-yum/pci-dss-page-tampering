@@ -36,6 +36,42 @@ export type ExternalScriptSource = {
    * captured from frames on different origins (no single frame to bind to).
    */
   frameUrl?: string
+  /**
+   * Diagnostics only — no matcher reads it. What the browser's frame tree said
+   * about the issuing frame, kept so the auditor report can say why
+   * `frameUrl` is missing (see `FrameReadings`).
+   */
+  frameReadings?: FrameReadings
+}
+
+/**
+ * The two readings of an external script's issuing frame, and whether a
+ * second copy of the script took its binding away. Kept beside `frameUrl` so
+ * an unbound script can be explained: a frame Puppeteer had not yet updated
+ * when the request left, a frame that navigated before the response, or
+ * copies loaded into frames on different origins. Raw URLs; the report
+ * redacts them.
+ */
+export type FrameReadings = {
+  /**
+   * The frame's URL as the request was sent. Absent when the run kept no
+   * request-time reading for this request (no `request` event matched it,
+   * or the frame had no URL), and always when the caller tracks none.
+   */
+  issued?: string
+  /** The frame's URL as the response arrived, read before any await. */
+  responded?: string
+  /** Whether request-time readings were tracked at all, so an absent `issued` can be read as "not recorded" rather than "not tracked". */
+  issuedTracked: boolean
+  /**
+   * Set when this copy and another copy of the script (same URL and hash) do
+   * not agree on one frame origin (see `agreedFrameUrl`): one came from a
+   * frame on another origin, or from no frame, or this copy was already
+   * unbound by its own readings. The report names the copy's own reason
+   * first, so this flag explains a missing binding only when the readings
+   * above do not.
+   */
+  copiesDisagree?: true
 }
 
 /**

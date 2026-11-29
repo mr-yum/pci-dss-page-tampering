@@ -240,7 +240,12 @@ const createFixtureRepo = (base: string, frameOrigin: string): string => {
 }
 
 type Hop = { url: string; kind: string }
-type Row = { name: string; status: string; observed: { initiatorChain?: Hop[] }; authorisation: { inherited?: { from: string; chain: Hop[]; mode: string } } }
+type Row = {
+  name: string
+  status: string
+  observed: { initiatorChain?: Hop[]; frame?: { bound: string | null; issuedIn: string | null; respondedIn: string | null; unbound?: string } }
+  authorisation: { inherited?: { from: string; chain: Hop[]; mode: string } }
+}
 type ReportTarget = { workflowId: string; scripts: Row[] }
 type Report = { targets: ReportTarget[] }
 
@@ -371,6 +376,19 @@ describe('trust inherited through loaders, in real Chrome', () => {
       expect(framed.authorisation.inherited).toBeUndefined()
     })
 
+    // observed.frame is how a document-hop miss is explained after the fact,
+    // so it must carry what Chrome reported, not what the chain claims.
+    it('reports the frame the request was issued from, read at request and at response', () => {
+      const framed = row('k', '/k/framed.js').observed.frame
+      expect(framed).toBeDefined()
+      expect(framed!.unbound).toBeUndefined()
+      for (const reading of [framed!.bound, framed!.issuedIn, framed!.respondedIn]) expect(new URL(reading!).hostname + new URL(reading!).pathname).toBe('localhost/k/frame')
+      // A forged chain reaches the frame's document; the frame it was really
+      // issued from is the page.
+      const forged = row('k', '/k/forged-script.js').observed.frame
+      expect(new URL(forged!.bound!).hostname + new URL(forged!.bound!).pathname).toBe('127.0.0.1/k/page')
+    })
+
     it('does not identify it on the same host with kinds: ["script"] — a document hop is not a script hop', () => {
       const scriptKind = row('k', '/k/framed-script-kind.js')
       expect(hops(scriptKind.observed.initiatorChain)).toEqual(['document:localhost/k/frame'])
@@ -397,6 +415,7 @@ describe('trust inherited through loaders, in real Chrome', () => {
     it('never satisfies it from a request whose frame was navigated to the vendor before the response', () => {
       const raced = rows('k').find((candidate) => candidate.name.endsWith('/k/forged-race.js'))
       expect(raced?.status ?? 'aborted').not.toBe('authorised')
+      if (raced !== undefined) expect(raced.observed.frame).toMatchObject({ bound: null, unbound: 'readings_disagree' })
     })
   })
 

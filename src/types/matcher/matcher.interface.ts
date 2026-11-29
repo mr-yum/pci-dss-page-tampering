@@ -11,6 +11,7 @@
 import type { SHA256Hash } from '../hash.js'
 import type { InitiatorHop } from '../initiator-chain.js'
 import type { InventoryScriptHashInfo } from '../inventory/model.js'
+import type { FrameReadings } from '../script.js'
 import type { AuthorizationResult } from './authorization-result.js'
 import type { AuthorizeOptions } from './authorization-trace.js'
 
@@ -209,6 +210,13 @@ export interface Matchable {
    * `frameUrl`, which is a pattern locating a frame to act in.)
    */
   frameUrl?: string
+  /**
+   * Diagnostics only, and never read by a matcher: the readings behind
+   * `frameUrl` (see `FrameReadings`), carried so the auditor report can say
+   * why a synthetic external script has no frame. Never set on the real-user
+   * lane.
+   */
+  frameReadings?: FrameReadings
 }
 
 /**

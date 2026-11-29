@@ -3,7 +3,7 @@ import type { Frame, HTTPRequest, HTTPResponse } from 'puppeteer'
 import { requestIdOf } from '../services/document-ledger.js'
 import type { DocumentId } from '../types/document.js'
 import { agreedFrameUrl } from '../types/initiator-chain.js'
-import type { InitiatorEvidence, ScriptInfo, UnansweredScriptRequest, UnreadScriptResponse } from '../types/script.js'
+import type { FrameReadings, InitiatorEvidence, ScriptInfo, UnansweredScriptRequest, UnreadScriptResponse } from '../types/script.js'
 import { createSha256Hash } from '../utils/hash.js'
 import { redactUrl } from '../utils/url.js'
 
@@ -157,7 +157,12 @@ export async function scriptResponseHandler(
   // its parent) between request and response has no single frame to bind
   // to. Chrome was observed to abort such a request anyway (2026-10-06);
   // this keeps the binding from depending on that.
-  const frameUrl = issuedFrameUrlOf === undefined ? frameUrlOf(response) : agreedFrameUrl(issuedFrameUrlOf(response.request()), frameUrlOf(response))
+  const issued = issuedFrameUrlOf?.(response.request())
+  const responded = frameUrlOf(response)
+  const frameUrl = issuedFrameUrlOf === undefined ? responded : agreedFrameUrl(issued, responded)
+  // Both readings, kept for the report: a script with no `frameUrl` is
+  // otherwise indistinguishable from one issued by no frame at all.
+  const frameReadings: FrameReadings = { issuedTracked: issuedFrameUrlOf !== undefined, ...(issued !== undefined ? { issued } : {}), ...(responded !== undefined ? { responded } : {}) }
   let scriptContent: string
   try {
     scriptContent = await response.text()
@@ -193,11 +198,13 @@ export async function scriptResponseHandler(
   // it along with the earlier page. Payment scoping collapses the copies
   // again within each scope.
   const kept = detectedScripts.find((scriptInfo) => scriptInfo.source.type === 'external' && scriptInfo.source.url === scriptUrl && scriptInfo.hash.value === scriptHash.value && scriptInfo.document === document)
-  if (kept !== undefined && kept.source.type === 'external' && kept.source.frameUrl !== undefined) {
-    // A second copy from a frame on another origin: the kept copy no longer
-    // has a single frame to bind a document hop to.
-    const agreed = agreedFrameUrl(kept.source.frameUrl, frameUrl)
-    if (agreed === undefined) delete kept.source.frameUrl
+  // A second copy from a frame on another origin, or one of the two with no
+  // frame: the kept copy has no single frame to bind a document hop to (and
+  // never adopts the second copy's). The flag only explains that in the
+  // report; when neither copy had a frame there is nothing to explain.
+  if (kept !== undefined && kept.source.type === 'external' && (kept.source.frameUrl !== undefined || frameUrl !== undefined) && agreedFrameUrl(kept.source.frameUrl, frameUrl) === undefined) {
+    delete kept.source.frameUrl
+    kept.source.frameReadings = { ...(kept.source.frameReadings ?? { issuedTracked: false }), copiesDisagree: true }
   }
   if (kept === undefined && scriptContent) {
     detectedScripts.push({
@@ -208,6 +215,7 @@ export async function scriptResponseHandler(
         ...(initiator !== undefined ? { initiator } : {}),
         ...(initiatorEvidence !== undefined ? { initiatorEvidence } : {}),
         ...(frameUrl !== undefined ? { frameUrl } : {}),
+        frameReadings,
       },
       hash: scriptHash,
       ...(document !== undefined ? { document } : {}),

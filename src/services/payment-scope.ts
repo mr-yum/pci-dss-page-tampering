@@ -185,9 +185,18 @@ function collapseExternal(scripts: ScriptInfo[]): ScriptInfo[] {
     // Copies captured in frames on different origins leave the kept copy
     // with no single frame (see `agreedFrameUrl`). A copy, not a mutation:
     // the summary is shared with the other scope.
-    if (first.source.type === 'external' && first.source.frameUrl !== undefined && script.source.type === 'external' && agreedFrameUrl(first.source.frameUrl, script.source.frameUrl) === undefined) {
+    // A copy with no frame beside one with a frame disagrees too; the kept
+    // copy never adopts a later copy's frame, and `copiesDisagree` explains
+    // the missing binding in the report.
+    if (
+      first.source.type === 'external' &&
+      script.source.type === 'external' &&
+      (first.source.frameUrl !== undefined || script.source.frameUrl !== undefined) &&
+      first.source.frameReadings?.copiesDisagree !== true &&
+      agreedFrameUrl(first.source.frameUrl, script.source.frameUrl) === undefined
+    ) {
       const { frameUrl: _dropped, ...source } = first.source
-      kept.set(key, { ...first, source })
+      kept.set(key, { ...first, source: { ...source, frameReadings: { ...(source.frameReadings ?? { issuedTracked: false }), copiesDisagree: true } } })
     }
   }
   return [...kept.values()]
