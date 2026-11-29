@@ -68,8 +68,13 @@ describe('observed.frame in the auditor report', () => {
     expect(frameOf(undefined, { issuedTracked: false, copiesDisagree: true })?.unbound).toBe('copies_disagree')
   })
 
-  it('shows a non-http frame URL by its scheme only', () => {
-    expect(frameOf(undefined, { issuedTracked: true, issued: 'data:text/html,<script>secret</script>', responded: VENDOR_FRAME })?.issuedIn).toBe('data:')
+  it.each([
+    ['data:', 'data:text/html,<script>secret</script>'],
+    // A blob: URL has an origin of its own; it must still show only its scheme.
+    ['blob:', 'blob:https://pay.vendor.example/0b6e-secret'],
+    ['file:', 'file:///Users/someone/secret.html'],
+  ])('shows a non-http frame URL by its scheme only (%s)', (scheme, url) => {
+    expect(frameOf(undefined, { issuedTracked: true, issued: url, responded: VENDOR_FRAME })?.issuedIn).toBe(scheme)
   })
 
   it('is set on external script rows that carry readings, and on nothing else', () => {

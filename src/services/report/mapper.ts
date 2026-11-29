@@ -125,14 +125,15 @@ export function redactInitiatorChain(chain: readonly InitiatorHop[]): ReportInit
  * A frame URL for the report: origin + path for http(s), `about:blank` /
  * `about:srcdoc` as they are (a frame not yet navigated is the very case this
  * field exists to show, and `redactUrl` would render it `nullblank`), and the
- * scheme alone for anything else.
+ * scheme alone for anything else. Chosen by protocol, not by origin: a
+ * `blob:https://…` URL has an origin too, and must still show only `blob:`.
  */
 function redactFrameUrl(url: string | undefined): string | null {
   if (url === undefined || url.trim() === '') return null
-  if (originOf(url) !== null) return redactUrl(url)
   try {
-    const parsed = new URL(url)
-    return parsed.protocol === 'about:' ? `about:${parsed.pathname}` : parsed.protocol
+    const { protocol, pathname } = new URL(url)
+    if (protocol === 'http:' || protocol === 'https:') return redactUrl(url)
+    return protocol === 'about:' ? `about:${pathname}` : protocol
   } catch {
     return null
   }

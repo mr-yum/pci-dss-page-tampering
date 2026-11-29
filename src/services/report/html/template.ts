@@ -141,7 +141,7 @@ const UNBOUND_FRAME_TEXT: Record<NonNullable<ReportScriptFrame['unbound']>, stri
   request_frame_unknown: 'no frame recorded when the request was sent',
   response_frame_unknown: 'no frame when the response arrived',
   readings_disagree: 'the frame changed origin between request and response',
-  copies_disagree: 'copies of it came from frames on different origins',
+  copies_disagree: 'its copies did not share one frame origin (one came from another origin, or from no frame)',
 }
 
 /**
