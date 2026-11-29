@@ -67,8 +67,13 @@ import type { TargetType } from './target.js'
  * `shared/matchers.json` and carries `ref: { name, site }` naming where the
  * target used it, and `run.inventorySources` lists the shared file when any
  * target referenced it. Additive and optional, so minor.
+ *
+ * 1.10.0 adds `observed.frame` on synthetic external script rows: the frame
+ * the request was issued from (read at request and at response), the frame
+ * a `document` hop binds to, and — when none does — why. Diagnostics only:
+ * no verdict changes, so minor.
  */
-export const REPORT_SCHEMA_VERSION = '1.9.0'
+export const REPORT_SCHEMA_VERSION = '1.10.0'
 
 /**
  * Where an observation sits relative to the payment page, when the target's
@@ -167,6 +172,40 @@ export type ReportObservedContent = {
    */
   initiatorChain?: ReportInitiatorHop[]
   alternateInitiatorChains?: ReportInitiatorHop[][]
+  /**
+   * Synthetic external scripts only (added in 1.10.0): the frame the browser
+   * issued this script's request from. Absent for inline scripts, headers,
+   * real-user observations, and scripts captured without frame tracking.
+   */
+  frame?: ReportScriptFrame
+}
+
+/**
+ * Where an external script's request came from, and whether that frame can
+ * bind a `document` hop (`initiatorHostMatcher` with `kinds`). Every URL is
+ * redacted to origin + path.
+ *
+ * `unbound` says why `bound` is null. The kept copy's own readings come
+ * first: `copies_disagree` is reported only when they would have bound a
+ * frame, or found none.
+ * - `no_frame` — neither reading has an http(s) origin (a worker, a frame
+ *   still on `about:blank`, no frame at all);
+ * - `request_frame_unknown` — the response-time reading has an origin but no
+ *   request-time one was recorded or it had none (`issuedIn` tells which);
+ * - `response_frame_unknown` — the reverse;
+ * - `readings_disagree` — both have origins and they differ (the frame
+ *   navigated between request and response);
+ * - `copies_disagree` — another copy of the script (same URL and hash) came
+ *   from a frame on another origin or from no frame, so neither binds.
+ */
+export type ReportScriptFrame = {
+  /** The frame a document hop binds to, or null when none does. */
+  bound: string | null
+  /** The frame's URL when the request was sent; null when none was recorded. */
+  issuedIn: string | null
+  /** The frame's URL when the response arrived; null when it had none. */
+  respondedIn: string | null
+  unbound?: 'no_frame' | 'request_frame_unknown' | 'response_frame_unknown' | 'readings_disagree' | 'copies_disagree'
 }
 
 export type ReportAuthorisation = {

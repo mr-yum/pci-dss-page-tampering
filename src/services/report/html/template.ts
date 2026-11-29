@@ -15,6 +15,7 @@ import type {
   ReportInitiatorHop,
   ReportMatcherRef,
   ReportResourceRow,
+  ReportScriptFrame,
   ReportStatusCounts,
   ReportTargetSection,
   ReportUnansweredRequest,
@@ -135,6 +136,27 @@ function formatLoadedBy(row: ReportResourceRow): RawHtml {
   </div>`
 }
 
+const UNBOUND_FRAME_TEXT: Record<NonNullable<ReportScriptFrame['unbound']>, string> = {
+  no_frame: 'no frame',
+  request_frame_unknown: 'no frame recorded when the request was sent',
+  response_frame_unknown: 'no frame when the response arrived',
+  readings_disagree: 'the frame changed origin between request and response',
+  copies_disagree: 'copies of it came from frames on different origins',
+}
+
+/**
+ * Why an external script binds no frame, so a `document`-hop entry that did
+ * not match can be explained. Not shown for `no_frame` (workers, the common
+ * case) — the JSON carries every row's frame.
+ */
+function formatUnboundFrame(row: ReportResourceRow): RawHtml {
+  const frame = row.observed.frame
+  if (frame?.unbound === undefined || frame.unbound === 'no_frame') return raw('')
+  return html`<div class="muted row-meta">
+    not bound to a frame: ${UNBOUND_FRAME_TEXT[frame.unbound]} (requested in <span class="mono">${frame.issuedIn ?? 'unrecorded'}</span>, answered in <span class="mono">${frame.respondedIn ?? 'none'}</span>)
+  </div>`
+}
+
 /** Render the authorising path, including every conjunct of an AND. */
 function formatProvenanceNode(node: ProvenanceNode): RawHtml {
   const children = node.children ?? []
@@ -169,7 +191,7 @@ function formatRow(row: ReportResourceRow, targetKey: string): RawHtml {
       <div class="mono resource-name">${row.name}</div>
       ${row.value === null ? '' : html`<div class="mono resource-value">${row.value}</div>`}
       <div class="muted row-meta">${row.origin.host ?? '—'} · ${row.workflowId}${row.occurrences > 1 ? html` · observed ${row.occurrences}×` : ''}</div>
-      ${formatLoadedBy(row)}
+      ${formatLoadedBy(row)}${formatUnboundFrame(row)}
       ${
         // A header's excerpt is its value, already shown above — repeating it
         // as a disclosure adds a row of noise per header and nothing else.

@@ -10,9 +10,11 @@
  */
 
 import type { ComparisonResultType } from '../../types/comparison.js'
-import { chainText, type InitiatorHop, INLINE_SCRIPT_NAME_PREFIX } from '../../types/initiator-chain.js'
+import { chainText, type InitiatorHop, INLINE_SCRIPT_NAME_PREFIX, originOf } from '../../types/initiator-chain.js'
 import type { Inventory, InventoryHeaderInfo, InventoryScriptInfo } from '../../types/inventory/model.js'
-import type { ReportAuthorisation, ReportAuthorisationInfo, ReportInitiatorHop, ReportObservedContent, ReportResourceKind, ReportResourceRow, ReportRowStatus } from '../../types/report.js'
+import type { Matchable } from '../../types/matcher/matcher.interface.js'
+import type { ReportAuthorisation, ReportAuthorisationInfo, ReportInitiatorHop, ReportObservedContent, ReportResourceKind, ReportResourceRow, ReportRowStatus, ReportScriptFrame } from '../../types/report.js'
+import type { FrameReadings } from '../../types/script.js'
 import { createSha256Hash } from '../../utils/hash.js'
 import { inventoryHeaderInfoToRawInventoryHeaderInfo } from '../../utils/inventory.js'
 import type { ProvenanceResolver } from '../../utils/provenance.js'
@@ -117,6 +119,65 @@ export function displayInitiatorChain(chain: readonly InitiatorHop[] | undefined
 /** A whole chain, redacted hop by hop. */
 export function redactInitiatorChain(chain: readonly InitiatorHop[]): ReportInitiatorHop[] {
   return chain.map(redactInitiatorHop)
+}
+
+/**
+ * A frame URL for the report: origin + path for http(s), `about:blank` /
+ * `about:srcdoc` as they are (a frame not yet navigated is the very case this
+ * field exists to show, and `redactUrl` would render it `nullblank`), and the
+ * scheme alone for anything else.
+ */
+function redactFrameUrl(url: string | undefined): string | null {
+  if (url === undefined || url.trim() === '') return null
+  if (originOf(url) !== null) return redactUrl(url)
+  try {
+    const parsed = new URL(url)
+    return parsed.protocol === 'about:' ? `about:${parsed.pathname}` : parsed.protocol
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Why the kept copy's own two readings bind no frame, or undefined when they
+ * would have bound one (mirrors `scriptResponseHandler`'s `agreedFrameUrl`).
+ */
+function ownUnboundReason(readings: FrameReadings): NonNullable<ReportScriptFrame['unbound']> | undefined {
+  const issued = originOf(readings.issued)
+  const responded = originOf(readings.responded)
+  // Untracked request-time readings bind on the response alone.
+  if (!readings.issuedTracked) return responded === null ? 'no_frame' : undefined
+  if (issued === null && responded === null) return 'no_frame'
+  if (issued === null) return 'request_frame_unknown'
+  if (responded === null) return 'response_frame_unknown'
+  return issued === responded ? undefined : 'readings_disagree'
+}
+
+/**
+ * Why an external script binds no frame (see `ReportScriptFrame`). The kept
+ * copy's own failure comes first: a copy that lost its frame to its own
+ * request/response race stays `request_frame_unknown` even when a later,
+ * correctly bound copy disagreed with it. `copies_disagree` is reported only
+ * when the kept copy's own readings bound a frame or found none.
+ */
+function unboundReason(readings: FrameReadings): NonNullable<ReportScriptFrame['unbound']> {
+  const own = ownUnboundReason(readings)
+  if (own !== undefined && own !== 'no_frame') return own
+  if (readings.copiesDisagree === true) return 'copies_disagree'
+  return own ?? 'no_frame'
+}
+
+/** The report's frame evidence for a synthetic external script, or undefined when none was captured. */
+export function toReportScriptFrame(script: Pick<Matchable, 'frameUrl' | 'frameReadings'>): ReportScriptFrame | undefined {
+  const readings = script.frameReadings
+  if (readings === undefined) return undefined
+  const bound = script.frameUrl === undefined ? null : redactFrameUrl(script.frameUrl)
+  return {
+    bound,
+    issuedIn: redactFrameUrl(readings.issued),
+    respondedIn: redactFrameUrl(readings.responded),
+    ...(script.frameUrl === undefined ? { unbound: unboundReason(readings) } : {}),
+  }
 }
 
 const STATUS_BY_RESULT_TYPE: Record<string, ReportRowStatus> = {
@@ -256,10 +317,12 @@ export function toReportRow(result: ComparisonResultType, inventory: Inventory, 
   const inherited = result.type === 'authorized_script' && result.inherited !== undefined
   const identification = 'inventoryEntry' in result && !inherited ? toReportMatcherRefOrNull(result.inventoryEntry.identifyWith) : null
   const script = result.type === 'authorized_script' || result.type === 'known_script_unauthorised_content' || result.type === 'unknown_script_found' ? result.script : null
+  const frame = script !== null && resource.kind === 'external_script' ? toReportScriptFrame(script) : undefined
   const observed: ReportObservedContent = {
     ...toObservedContent(resource.content, resource.hash),
     ...(script?.initiatorChain !== undefined && script.initiatorChain.length > 0 ? { initiatorChain: redactInitiatorChain(script.initiatorChain) } : {}),
     ...(script?.alternateInitiatorChains !== undefined && script.alternateInitiatorChains.length > 0 ? { alternateInitiatorChains: script.alternateInitiatorChains.map(redactInitiatorChain) } : {}),
+    ...(frame !== undefined ? { frame } : {}),
   }
 
   return {

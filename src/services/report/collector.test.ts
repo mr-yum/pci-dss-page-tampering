@@ -538,7 +538,7 @@ describe('ReportCollector unanswered script requests', () => {
       [5, 'https://challenge.example.test/widget'],
       [7, 'https://challenge.example.test/widget'],
     ])
-    expect(report.schemaVersion).toBe('1.9.0')
+    expect(report.schemaVersion).toBe('1.10.0')
   })
 
   it('records an empty list when every request was answered', () => {

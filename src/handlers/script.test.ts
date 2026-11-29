@@ -694,6 +694,66 @@ describe('scriptResponseHandler', () => {
       await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, VENDOR_FRAME), detectedScripts)
       expect(detectedScripts[0]!.source).not.toHaveProperty('frameUrl')
     })
+
+    // Diagnostics for the auditor report: a missing frameUrl must be
+    // explainable after the fact, so both readings are kept as they were.
+    describe('the readings behind it (frameReadings)', () => {
+      const readingsOf = (script: ScriptInfo | undefined) => (script?.source.type === 'external' ? script.source.frameReadings : 'not external')
+
+      it('keeps both readings and whether the request-time one was tracked', async () => {
+        const detectedScripts: ScriptInfo[] = []
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, VENDOR_FRAME), detectedScripts, undefined, undefined, undefined, () => 'about:blank')
+        expect(frameOf(detectedScripts[0])).toBeUndefined()
+        expect(readingsOf(detectedScripts[0])).toEqual({ issuedTracked: true, issued: 'about:blank', responded: VENDOR_FRAME })
+      })
+
+      it('says a request-time reading was tracked but missing, rather than omitting the fact', async () => {
+        const detectedScripts: ScriptInfo[] = []
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, VENDOR_FRAME), detectedScripts, undefined, undefined, undefined, () => undefined)
+        expect(readingsOf(detectedScripts[0])).toEqual({ issuedTracked: true, responded: VENDOR_FRAME })
+      })
+
+      it('records that request-time readings were not tracked at all', async () => {
+        const detectedScripts: ScriptInfo[] = []
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js'), detectedScripts)
+        expect(readingsOf(detectedScripts[0])).toEqual({ issuedTracked: false })
+      })
+
+      it.each([
+        ['a framed copy then an unframed one', VENDOR_FRAME, undefined],
+        ['an unframed copy then a framed one', undefined, VENDOR_FRAME],
+        ['copies from frames on two origins', VENDOR_FRAME, 'https://shop.example.com/checkout'],
+      ])('flags copies that disagree: %s', async (_label, first, second) => {
+        const detectedScripts: ScriptInfo[] = []
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, first), detectedScripts)
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, second), detectedScripts)
+        expect(detectedScripts).toHaveLength(1)
+        expect(frameOf(detectedScripts[0])).toBeUndefined()
+        expect(readingsOf(detectedScripts[0])).toMatchObject({ copiesDisagree: true })
+      })
+
+      // The first copy lost its frame to the request-time race; a later copy
+      // from the same vendor frame binds. The kept copy's own readings must
+      // survive, so the report can name the race rather than the copies.
+      it('keeps a raced copy’s own readings when a bound copy follows it', async () => {
+        const detectedScripts: ScriptInfo[] = []
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, VENDOR_FRAME), detectedScripts, undefined, undefined, undefined, () => 'about:blank')
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, VENDOR_FRAME), detectedScripts, undefined, undefined, undefined, () => VENDOR_FRAME)
+        expect(detectedScripts).toHaveLength(1)
+        expect(frameOf(detectedScripts[0])).toBeUndefined()
+        expect(readingsOf(detectedScripts[0])).toEqual({ issuedTracked: true, issued: 'about:blank', responded: VENDOR_FRAME, copiesDisagree: true })
+      })
+
+      it.each([
+        ['both copies have no frame', undefined, undefined],
+        ['both copies come from one origin', VENDOR_FRAME, 'https://pay.vendor.example/frame/step-2'],
+      ])('does not flag copies when %s', async (_label, first, second) => {
+        const detectedScripts: ScriptInfo[] = []
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, first), detectedScripts)
+        await scriptResponseHandler(scriptResponse('body', 'https://cdn.vendor.example/c.js', undefined, second), detectedScripts)
+        expect(readingsOf(detectedScripts[0])).not.toHaveProperty('copiesDisagree')
+      })
+    })
   })
 
   describe('initiator attribution (CDP request initiator → Matchable.initiator)', () => {

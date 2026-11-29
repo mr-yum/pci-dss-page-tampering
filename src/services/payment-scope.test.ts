@@ -129,6 +129,28 @@ describe('partitionByPaymentScope', () => {
       expect(result[0]!.document).toBe(BOOKING)
       expect(first.source).toHaveProperty('frameUrl', 'https://pay.vendor.example/a')
     })
+
+    // The report explains a missing binding from this flag.
+    const readings = (script: ScriptInfo | undefined) => (script?.source.type === 'external' ? script.source.frameReadings : undefined)
+
+    it.each([
+      ['a framed copy beside one on another origin', 'https://pay.vendor.example/a', 'https://book.example.test/venue/checkout'],
+      ['a framed copy beside an unframed one', 'https://pay.vendor.example/a', undefined],
+      ['an unframed copy beside a framed one', undefined, 'https://pay.vendor.example/a'],
+    ])('flags copies that disagree (%s) without touching the summary', (_label, firstFrame, otherFrame) => {
+      const first = inFrame(BOOKING, firstFrame)
+      const [kept] = collapsed([first, inFrame(CHECKOUT, otherFrame)])
+      expect(readings(kept)).toMatchObject({ copiesDisagree: true })
+      expect(readings(first)).toBeUndefined()
+    })
+
+    it.each([
+      ['every copy agrees on its origin', 'https://pay.vendor.example/a', 'https://pay.vendor.example/b'],
+      ['no copy has a frame', undefined, undefined],
+    ])('does not flag copies when %s', (_label, firstFrame, otherFrame) => {
+      const [kept] = collapsed([inFrame(BOOKING, firstFrame), inFrame(CHECKOUT, otherFrame)])
+      expect(readings(kept)?.copiesDisagree).toBeUndefined()
+    })
   })
 
   // Detection always deduped inline scripts by hash across scans, but kept two
