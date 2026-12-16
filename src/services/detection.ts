@@ -204,9 +204,12 @@ export class DetectionService implements IDetectionService {
     let page: Page
     try {
       page = await context.newPage()
+      // Fetch script bodies in each document instead of cache revalidation.
+      // Puppeteer applies this to iframe sessions too.
+      await page.setCacheEnabled(false)
     } catch (error) {
       // The finally below only runs once the workflow try is entered; close
-      // the context here so a failed page creation cannot leak it. Never let
+      // the context here so failed page creation or cache setup cannot leak it. Never let
       // a cleanup failure mask the original error.
       await context.close().catch(() => undefined)
       throw error

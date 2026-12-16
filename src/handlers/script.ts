@@ -104,9 +104,14 @@ export type UnreadScriptAccounting = {
 /** Reason recorded for a body that was read only after the run had been accounted for. */
 export const SCRIPT_READ_LATE_REASON = 'the response body finished reading only after the workflow had been accounted for'
 
-/** Whether a response is one the handler reads and compares: an OK script. */
+export const SCRIPT_NOT_MODIFIED_REASON = 'HTTP 304 carried no script body, so any cached copy that ran was not verified'
+
+/**
+ * Whether a script response must be compared or accounted for as unread.
+ * A cached redirect revalidated with 304 is also recorded as unread, failing secure.
+ */
 export function isMonitoredScriptResponse(response: HTTPResponse): boolean {
-  return response.request().resourceType() === 'script' && response.ok()
+  return response.request().resourceType() === 'script' && (response.ok() || response.status() === 304)
 }
 
 /** The unread-script record for a response, without the reason. */
@@ -150,6 +155,14 @@ export async function scriptResponseHandler(
   // Read the step now, before the await: the record names the step the
   // response arrived in, which is the step that caused it.
   const step = accounting?.step ?? 0
+  // A 304 does not verify the cached bytes that ran in this document.
+  // Record the gap even if another document supplied a readable 200.
+  if (response.status() === 304) {
+    const record: UnreadScriptResponse = { ...describeScriptResponse(response, document, step), reason: SCRIPT_NOT_MODIFIED_REASON }
+    console.error(`Could not verify script ${redactUrl(record.url)} (HTTP 304, step ${step}, document ${document ?? 'unattributed'}); it was not compared and is recorded as unread: ${record.reason}`)
+    if (accounting !== undefined) recordUnreadScript(accounting.unread, record)
+    return
+  }
   // And the frame that issued the request, from the browser's frame tree,
   // before the frame can navigate on: see `Matchable.frameUrl`. When the
   // caller recorded the frame's URL as the request was sent, the two readings
@@ -182,6 +195,17 @@ export async function scriptResponseHandler(
     const record: UnreadScriptResponse = { ...describeScriptResponse(response, document, step), reason: SCRIPT_READ_LATE_REASON }
     console.error(`Script ${redactUrl(record.url)} (HTTP ${record.status}, step ${step}, document ${document ?? 'unattributed'}) finished reading after the workflow was accounted for; it was not compared and is recorded as unread.`)
     recordUnreadScript(accounting.unread, record)
+    return
+  }
+
+  if (scriptContent === '') {
+    if (Number(response.headers()['content-length']) > 0 || response.fromCache()) {
+      const record: UnreadScriptResponse = { ...describeScriptResponse(response, document, step), reason: 'the script body read as empty despite a positive content-length or a cached response' }
+      console.error(`Could not verify script ${redactUrl(record.url)} (HTTP ${record.status}, step ${step}, document ${document ?? 'unattributed'}); it was not compared and is recorded as unread: ${record.reason}`)
+      if (accounting !== undefined) recordUnreadScript(accounting.unread, record)
+    } else {
+      console.log(`Script ${redactUrl(response.url())} (HTTP ${response.status()}, step ${step}, document ${document ?? 'unattributed'}) has an empty body; there is no script content to compare.`)
+    }
     return
   }
 
@@ -423,7 +447,7 @@ export class PendingScriptReads {
       const listed = this.unanswered.get(request)
       if (listed === undefined) return
       const status = response.status()
-      // A redirect hop is answered by the redirect: the request it redirects
+      // A redirect hop (not a monitored 304) is answered by the redirect: the request it redirects
       // to is a request of its own, tracked and judged on its own. It shares
       // this hop's DevTools request id, so keeping the hop listed would let
       // the target's finished body turn the hop into a second, misdescribed
