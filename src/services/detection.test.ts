@@ -1927,7 +1927,7 @@ describe('DetectionService script accounting wiring', () => {
   const scriptRequest = (url: string, options: { frame?: Frame; id?: string; response?: unknown } = {}) =>
     ({ resourceType: () => 'script', url: () => url, frame: () => options.frame ?? null, id: options.id ?? url, response: () => options.response ?? null, initiator: () => undefined }) as unknown as HTTPRequest
 
-  it('disables the HTTP cache on every new monitor page before navigation', async () => {
+  it('disables the HTTP cache before navigation in independent monitor runs', async () => {
     const pages: Record<string, unknown>[] = []
     for (let attempt = 0; attempt < 2; attempt++) {
       const summary = await run({
@@ -1942,6 +1942,22 @@ describe('DetectionService script accounting wiring', () => {
     }
     expect(pages).toHaveLength(2)
     expect(pages[0]).not.toBe(pages[1])
+  })
+
+  it.each([false, true])('closes the context and preserves a cache-setup error (close fails: %s)', async (closeFails) => {
+    const cacheError = new Error('cache configuration refused')
+    const page = { setCacheEnabled: jest.fn().mockRejectedValue(cacheError), evaluateOnNewDocument: jest.fn() }
+    const context = { newPage: jest.fn().mockResolvedValue(page), close: closeFails ? jest.fn().mockRejectedValue(new Error('context close refused')) : jest.fn().mockResolvedValue(undefined) }
+    const workflowBrowser = { createBrowserContext: jest.fn().mockResolvedValue(context) } as unknown as Browser
+    const service = serviceInternals()
+    service.navigateToTarget = jest.fn()
+
+    await expect(service.detectAttempt(workflowBrowser, target)).rejects.toBe(cacheError)
+    expect(page.setCacheEnabled).toHaveBeenCalledTimes(1)
+    expect(page.setCacheEnabled).toHaveBeenCalledWith(false)
+    expect(context.close).toHaveBeenCalledTimes(1)
+    expect(service.navigateToTarget).not.toHaveBeenCalled()
+    expect(page.evaluateOnNewDocument).not.toHaveBeenCalled()
   })
 
   it('records a script that finished with no response surfaced as unread (requestfinished)', async () => {

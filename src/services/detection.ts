@@ -204,8 +204,8 @@ export class DetectionService implements IDetectionService {
     let page: Page
     try {
       page = await context.newPage()
-      // Fetch the body in each document instead of revalidating a cached
-      // script with a bodyless 304. Puppeteer applies this to iframe sessions too.
+      // Fetch script bodies in each document instead of cache revalidation.
+      // Puppeteer applies this to iframe sessions too.
       await page.setCacheEnabled(false)
     } catch (error) {
       // The finally below only runs once the workflow try is entered; close

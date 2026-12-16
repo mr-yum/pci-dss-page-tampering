@@ -152,8 +152,8 @@ export async function scriptResponseHandler(
   // Read the step now, before the await: the record names the step the
   // response arrived in, which is the step that caused it.
   const step = accounting?.step ?? 0
-  // A 304 has no script body. Never hash its empty payload or reuse bytes
-  // from another document without proving they are the bytes that ran here.
+  // A 304 does not verify the cached bytes that ran in this document.
+  // Record the gap even if another document supplied a readable 200.
   if (response.status() === 304) {
     const record: UnreadScriptResponse = { ...describeScriptResponse(response, document, step), reason: SCRIPT_NOT_MODIFIED_REASON }
     console.error(`Could not verify script ${redactUrl(record.url)} (HTTP 304, step ${step}, document ${document ?? 'unattributed'}); it was not compared and is recorded as unread: ${record.reason}`)
