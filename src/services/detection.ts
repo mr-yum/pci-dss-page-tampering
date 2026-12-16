@@ -69,6 +69,12 @@ const NAVIGATION_ATTEMPT_TIMEOUT_MS = 120000
 // unanswered is recorded as evidence (see UnansweredScriptRequest).
 const SCRIPT_READ_SETTLE_TIMEOUT_MS = 15000
 
+// Within that deadline, how long nothing may have started or finished before
+// the wait ends. Returning the moment nothing is outstanding lands in the gap
+// of a chained load (a module loader running one module, then requesting the
+// next): the context closed under the next links and their bodies went unread.
+const SCRIPT_READ_QUIET_MS = 1000
+
 // Response bodies Chrome keeps outside the renderer, so they survive the page
 // navigating away (see retainResponseBodies). Caps, not allocations: a body
 // evicted past them is recorded as unread, never silently lost.
@@ -124,19 +130,20 @@ class WorkflowAttemptError extends Error {
 export class DetectionService implements IDetectionService {
   private readonly totpSeeds: ReadonlyMap<string, string>
 
-  private readonly scriptSettle: { deadlineMs: number; closeGraceMs: number }
+  private readonly scriptSettle: { deadlineMs: number; closeGraceMs: number; quietMs?: number }
   private readonly frameDiagnosisMs: number
 
   /**
    * @param options.scriptSettle How long a finished workflow waits for script
-   *   requests and reads, and how long a closed context is given. Overridable
-   *   for tests only; production uses the defaults.
+   *   requests and reads, the quiet window it waits out within that (none when
+   *   omitted), and how long a closed context is given. Overridable for tests
+   *   only; production uses the defaults.
    * @param options.frameDiagnosisMs Bound on each probe that describes a framed
    *   step's timeout. Overridable for tests only.
    */
-  constructor(options: { totpSeeds?: ReadonlyMap<string, string>; scriptSettle?: { deadlineMs: number; closeGraceMs: number }; frameDiagnosisMs?: number } = {}) {
+  constructor(options: { totpSeeds?: ReadonlyMap<string, string>; scriptSettle?: { deadlineMs: number; closeGraceMs: number; quietMs?: number }; frameDiagnosisMs?: number } = {}) {
     this.totpSeeds = options.totpSeeds ?? new Map()
-    this.scriptSettle = options.scriptSettle ?? { deadlineMs: SCRIPT_READ_SETTLE_TIMEOUT_MS, closeGraceMs: SCRIPT_READ_CLOSE_GRACE_MS }
+    this.scriptSettle = options.scriptSettle ?? { deadlineMs: SCRIPT_READ_SETTLE_TIMEOUT_MS, closeGraceMs: SCRIPT_READ_CLOSE_GRACE_MS, quietMs: SCRIPT_READ_QUIET_MS }
     this.frameDiagnosisMs = options.frameDiagnosisMs ?? FRAME_DIAGNOSIS_TIMEOUT_MS
   }
   async detect(browser: Browser, target: Target, inventoryHeaders: readonly InventoryHeaderInfo[] = []): Promise<DetectionSummary> {
@@ -425,15 +432,30 @@ export class DetectionService implements IDetectionService {
       // unread, which fails the run. A request with no response and no sign
       // its body finished never ran on the page, so PendingScriptReads keeps
       // it as evidence only.
-      this.recordUnsettled(await pendingScriptReads.settle(this.scriptSettle.deadlineMs, atDeadline(this.scriptSettle.deadlineMs)), unreadScripts, target)
+      // Only returns once nothing has started or finished for the quiet
+      // window, so a chain of loads still going as the workflow ends is
+      // waited out rather than cut off between two of its links.
+      this.recordUnsettled(
+        await pendingScriptReads.settle(this.scriptSettle.deadlineMs, atDeadline(this.scriptSettle.deadlineMs), this.scriptSettle.quietMs === undefined ? {} : { quietMs: this.scriptSettle.quietMs }),
+        unreadScripts,
+        target,
+      )
       // The run is accounted for from here: a read that lands late is recorded
       // as unread rather than compared (UnreadScriptAccounting.sealed) — and a
       // response that finally answers a request reported unanswered takes it
       // off that list, so it is counted once, as unread. A read that fails a
       // second time as the context closes is the same gap, deduplicated by
       // recordUnreadScript. The arrays stay live rather than being copied, so
-      // a record made while the context closes is not lost.
+      // a record made while the context closes is not lost. Sealed before any
+      // further await, so a read the deadline already recorded as unread
+      // cannot also be compared if it completes during the scan below.
       scriptsSealed = true
+      // Code the drain let run (a module that arrived in it) can insert inline
+      // scripts after the last step's scan: scan once more. Inline scripts are
+      // read from the DOM, not from a response body, so the seal does not
+      // apply to them.
+      const drainedInlineScripts = await this.detectNewInlineScripts(page, internalScripts, tracker, insertions)
+      drainedInlineScripts.forEach((script) => internalScripts.push(script))
     } catch (e) {
       // Enhanced error logging for the main catch block
       if (e instanceof Error && e.name === 'TimeoutError') {
@@ -470,7 +492,7 @@ export class DetectionService implements IDetectionService {
       // it records the step the context closed in, like any detached frame's
       // — but only when the close was seen to succeed, so a failed close never
       // reads as a detach nobody observed.
-      this.recordUnsettled(await pendingScriptReads.settle(this.scriptSettle.closeGraceMs, AT_CLOSE, closed ? currentStep : undefined), unreadScripts, target)
+      this.recordUnsettled(await pendingScriptReads.settle(this.scriptSettle.closeGraceMs, AT_CLOSE, closed ? { closedAtStep: currentStep } : {}), unreadScripts, target)
     }
 
     const declared = puppeteerWorkflow.locatorActions.some((step: PuppeteerLocatorAction) => step.paymentPage === true)
