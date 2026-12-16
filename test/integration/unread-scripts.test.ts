@@ -84,11 +84,28 @@ const script = (response: http.ServerResponse, url: string): void => {
   response.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }).end(`window.__loaded=(window.__loaded||[]).concat(${JSON.stringify(url)});`)
 }
 
-const startServer = (): Promise<http.Server & { release: () => void }> =>
+type PageServer = http.Server & { release: () => void; cacheRequests: { path: string; status: number }[] }
+
+const startServer = (): Promise<PageServer> =>
   new Promise((resolve) => {
     const held: http.ServerResponse[] = []
+    const cacheRequests: PageServer['cacheRequests'] = []
     const server = http.createServer((request, response) => {
       const url = (request.url ?? '/').split('?')[0]!
+      if (url === '/cached.js' || url === '/frame/cached.js') {
+        const status = request.headers['if-none-match'] === '"sdk-v1"' ? 304 : 200
+        cacheRequests.push({ path: url, status })
+        return response.writeHead(status, { 'content-type': 'text/javascript', 'cache-control': 'public, max-age=300', etag: '"sdk-v1"' }).end(status === 200 ? 'window.cachedSDK = true;' : undefined)
+      }
+      if (url === '/not-modified.js') return response.writeHead(304).end()
+      if (url === '/frame/cached') return response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end('<script src="/frame/cached.js"></script>')
+      if (url === '/shop/cart' || url === '/shop/cached-pay') {
+        const frameOrigin = `http://localhost:${(server.address() as AddressInfo).port}`
+        return response
+          .writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' })
+          .end(`<script src="/cached.js"></script><iframe src="${frameOrigin}/frame/cached"></iframe><span>Card ready</span><button onclick="location.href='/shop/cached-pay'">Checkout</button>`)
+      }
+      if (url === '/shop/not-modified') return response.writeHead(200, { 'content-type': 'text/html' }).end('<script src="/not-modified.js"></script><span>Card ready</span>')
       if (url === '/sdk.js' || LATE_SCRIPTS.includes(url) || url === FRAME_SDK || FRAME_LATE_SCRIPTS.includes(url)) return script(response, url)
       if (url === '/shop/checkout') return response.writeHead(200, { 'content-type': 'text/html' }).end(checkoutPage)
       if (url === '/shop/framed-checkout') return response.writeHead(200, { 'content-type': 'text/html' }).end(framedCheckoutPage(`http://localhost:${(server.address() as AddressInfo).port}`))
@@ -121,12 +138,18 @@ const startServer = (): Promise<http.Server & { release: () => void }> =>
     const release = (): void => {
       for (const response of held) response.destroy()
     }
-    server.listen(0, '127.0.0.1', () => resolve(Object.assign(server, { release })))
+    server.listen(0, '127.0.0.1', () => resolve(Object.assign(server, { release, cacheRequests })))
   })
 
-type Scenario = 'navigation' | 'unanswered' | 'cross-site-frame' | 'removed-frame'
+type Scenario = 'navigation' | 'unanswered' | 'cross-site-frame' | 'removed-frame' | 'cache' | 'not-modified'
 
 const stepsFor = (scenario: Scenario): object[] => {
+  if (scenario === 'cache' || scenario === 'not-modified')
+    return [
+      ...(scenario === 'cache' ? [{ description: 'Checkout', waitFor: [{ type: 'button', identifier: 'Checkout' }], action: { type: 'click', waitForNavigation: true } }] : []),
+      { description: 'Card entry ready', paymentPage: true, waitFor: [{ type: 'span', identifier: 'Card ready' }], action: { type: 'escape', delay: 300 } },
+    ]
+
   if (scenario === 'removed-frame') {
     return [
       { description: 'Card entry ready', paymentPage: true, waitFor: [{ type: 'span', identifier: 'Card ready' }], action: { type: 'escape', delay: 300 } },
@@ -165,7 +188,7 @@ const createFixtureRepo = (base: string, scenario: Scenario): string => {
   fs.mkdirSync(path.join(repoPath, 'targets'))
   fs.mkdirSync(path.join(repoPath, 'workflows'))
   fs.writeFileSync(path.join(repoPath, 'workflows/pay.json'), JSON.stringify({ steps: stepsFor(scenario) }))
-  const checkoutUrl = `${base}${scenario === 'cross-site-frame' || scenario === 'removed-frame' ? '/shop/framed-checkout' : '/shop/checkout'}`
+  const checkoutUrl = `${base}${scenario === 'cache' ? '/shop/cart' : scenario === 'not-modified' ? '/shop/not-modified' : scenario === 'cross-site-frame' || scenario === 'removed-frame' ? '/shop/framed-checkout' : '/shop/checkout'}`
   const inventory = {
     target: {
       workflows: [
@@ -197,7 +220,7 @@ type Unread = { url: string; scope?: string; status: number; reason: string }
 type Unanswered = { url: string; scope?: string; step: number; reason: string; detachedAtStep?: number; detachedFrameUrl?: string }
 type ReportTarget = { workflowId: string; scripts: Row[]; unreadScripts: Unread[]; unansweredRequests: Unanswered[] }
 type Report = { run: { status: string }; summary: { scriptsUnread: number; requestsUnanswered: number }; targets: ReportTarget[] }
-type Run = { server: http.Server & { release: () => void }; repoPath: string; workDir: string; output: string; status: number | null; report: Report }
+type Run = { server: PageServer; repoPath: string; workDir: string; output: string; status: number | null; report: Report }
 
 const runDetection = async (scenario: Scenario): Promise<Run> => {
   const server = await startServer()
@@ -360,5 +383,44 @@ describe('a cross-site frame removed while one of its script requests is outstan
     expect(run.output).not.toContain('no response had arrived 15s')
     expect(run.report.run.status).toBe('complete')
     expect(run.status).toBe(ExitCode.Success)
+  })
+})
+
+describe('cached and revalidated payment scripts', () => {
+  jest.setTimeout(240_000)
+
+  it('fetches fresh bodies in both documents and cross-site frames, keeping the payment copies', async () => {
+    const run = await runDetection('cache')
+    try {
+      expect(run.server.cacheRequests.sort((a, b) => a.path.localeCompare(b.path))).toEqual([
+        { path: '/cached.js', status: 200 },
+        { path: '/cached.js', status: 200 },
+        { path: '/frame/cached.js', status: 200 },
+        { path: '/frame/cached.js', status: 200 },
+      ])
+      expect(comparedPaths(run.report.targets[0]!)).toEqual(['/cached.js:outside_payment:unknown', '/cached.js:payment:unknown', '/frame/cached.js:outside_payment:unknown', '/frame/cached.js:payment:unknown'])
+      expect(run.report.targets[0]!.unreadScripts).toEqual([])
+      expect(run.report.targets[0]!.unansweredRequests).toEqual([])
+      expect(run.report.run.status).toBe('complete')
+      expect(run.status).toBe(ExitCode.Success)
+    } finally {
+      await stop(run)
+    }
+  })
+
+  it('records an unexpected 304 on the payment page as unread and exits 2', async () => {
+    const run = await runDetection('not-modified')
+    try {
+      const target = run.report.targets[0]!
+      expect(target.scripts).toEqual([])
+      expect(target.unreadScripts).toEqual([expect.objectContaining({ url: expect.stringMatching(/\/not-modified\.js$/), status: 304, scope: 'payment', reason: 'HTTP 304 revalidated a cached script; its executed body was not verified' })])
+      expect(target.unansweredRequests).toEqual([])
+      expect(run.report.summary.scriptsUnread).toBe(1)
+      expect(run.report.run.status).toBe('partial')
+      expect(run.output).toContain('Scripts Not Read')
+      expect(run.status).toBe(ExitCode.ExecutionError)
+    } finally {
+      await stop(run)
+    }
   })
 })

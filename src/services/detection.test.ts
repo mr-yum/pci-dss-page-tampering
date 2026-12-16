@@ -90,6 +90,7 @@ describe('DetectionService framed workflow actions', () => {
     const timeoutError = Object.assign(new Error('payment response timed out'), { name: 'TimeoutError' })
     const page = {
       setDefaultTimeout: jest.fn(),
+      setCacheEnabled: jest.fn().mockResolvedValue(undefined),
       setDefaultNavigationTimeout: jest.fn(),
       evaluateOnNewDocument: jest.fn().mockResolvedValue(undefined),
       on: jest.fn().mockReturnThis(),
@@ -1507,6 +1508,7 @@ describe('DetectionService payment page scope', () => {
     const page = {
       $: jest.fn(async () => ((options.targetPresent ?? (() => true))() ? {} : null)),
       setDefaultTimeout: jest.fn(),
+      setCacheEnabled: jest.fn().mockResolvedValue(undefined),
       setDefaultNavigationTimeout: jest.fn(),
       evaluateOnNewDocument: jest.fn().mockResolvedValue(undefined),
       on: jest.fn().mockReturnThis(),
@@ -1869,7 +1871,7 @@ describe('DetectionService script accounting wiring', () => {
     options: {
       onAction?: (emit: (event: string, ...args: unknown[]) => void, sessionEmit: (event: string, payload: unknown) => void, page: Record<string, unknown>) => void
       onClose?: (emit: (event: string, ...args: unknown[]) => void) => void
-      onNavigate?: (emit: (event: string, ...args: unknown[]) => void) => void
+      onNavigate?: (emit: (event: string, ...args: unknown[]) => void, page: Record<string, unknown>) => void
       closeFails?: boolean
     } = {},
   ) {
@@ -1882,6 +1884,7 @@ describe('DetectionService script accounting wiring', () => {
     }
     const page: Record<string, unknown> = {
       setDefaultTimeout: jest.fn(),
+      setCacheEnabled: jest.fn().mockResolvedValue(undefined),
       setDefaultNavigationTimeout: jest.fn(),
       evaluateOnNewDocument: jest.fn().mockResolvedValue(undefined),
       url: jest.fn().mockReturnValue('https://shop.example.test/checkout'),
@@ -1913,7 +1916,7 @@ describe('DetectionService script accounting wiring', () => {
 
     const service = new DetectionService({ scriptSettle: SETTLE }) as unknown as DetectionServiceInternals & { getInlineScriptsSettled: () => Promise<unknown> }
     service.applyRealisticUserAgent = jest.fn().mockResolvedValue(undefined)
-    service.navigateToTarget = jest.fn().mockImplementation(async () => options.onNavigate?.(emit))
+    service.navigateToTarget = jest.fn().mockImplementation(async () => options.onNavigate?.(emit, page))
     service.waitForInitialActionTarget = jest.fn().mockResolvedValue({ context: page })
     service.getInlineScriptsSettled = jest.fn().mockResolvedValue({ inlineScripts: [], insertions: [] })
     service.executeAction = jest.fn().mockImplementation(async () => options.onAction?.(emit, sessionEmit, page))
@@ -1923,6 +1926,23 @@ describe('DetectionService script accounting wiring', () => {
   const frame = (client?: unknown) => ({ client, url: () => 'https://pay.example.test/card', parentFrame: () => null }) as unknown as Frame
   const scriptRequest = (url: string, options: { frame?: Frame; id?: string; response?: unknown } = {}) =>
     ({ resourceType: () => 'script', url: () => url, frame: () => options.frame ?? null, id: options.id ?? url, response: () => options.response ?? null, initiator: () => undefined }) as unknown as HTTPRequest
+
+  it('disables the HTTP cache on every new monitor page before navigation', async () => {
+    const pages: Record<string, unknown>[] = []
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const summary = await run({
+        onNavigate: (_emit, page) => {
+          expect(page['setCacheEnabled']).toHaveBeenCalledTimes(1)
+          expect(page['setCacheEnabled']).toHaveBeenCalledWith(false)
+          pages.push(page)
+        },
+      })
+      expect(summary.scriptSummary.unreadScripts).toEqual([])
+      expect(summary.scriptSummary.unansweredRequests).toEqual([])
+    }
+    expect(pages).toHaveLength(2)
+    expect(pages[0]).not.toBe(pages[1])
+  })
 
   it('records a script that finished with no response surfaced as unread (requestfinished)', async () => {
     const summary = await run({

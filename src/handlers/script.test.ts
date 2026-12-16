@@ -1,6 +1,7 @@
 import type { Frame, HTTPRequest, HTTPResponse } from 'puppeteer'
 
 import type { ScriptInfo, UnreadScriptResponse } from '../types/script.js'
+import { createSha256Hash } from '../utils/hash.js'
 import { PendingScriptReads, recordUnreadScript, SCRIPT_BODY_WITHOUT_RESPONSE_REASON, SCRIPT_READ_LATE_REASON, SCRIPT_REQUEST_FRAME_DETACHED_REASON, scriptResponseHandler } from './script.js'
 
 type MockInitiator = { type?: string; url?: string; stack?: { callFrames: { url?: string }[] } }
@@ -35,6 +36,81 @@ function unreadableResponse(url = 'https://cdn.example.com/pay.js?token=secret',
 }
 
 describe('scriptResponseHandler', () => {
+  describe('a revalidated script', () => {
+    beforeEach(() => jest.spyOn(console, 'error').mockImplementation())
+    afterEach(() => jest.restoreAllMocks())
+
+    const reason = 'HTTP 304 revalidated a cached script; its executed body was not verified'
+
+    it.each([false, true])('records a 304 as unread in its own document (earlier 200: %s)', async (earlierBody) => {
+      const scripts: ScriptInfo[] = []
+      const unread: UnreadScriptResponse[] = []
+      if (earlierBody) await scriptResponseHandler(scriptResponse('sdk'), scripts, 'loader-cart')
+      const before = structuredClone(scripts)
+      const text = jest.fn().mockResolvedValue('must not compare a 304 body')
+      const request = scriptResponse('').request()
+      const response = { ...scriptResponse(''), request: () => request, ok: () => false, status: () => 304, text } as unknown as HTTPResponse
+      const reads = new PendingScriptReads()
+      reads.trackRequest(response.request(), 9, () => 'loader-pay')
+      const read = scriptResponseHandler(response, scripts, 'loader-pay', { unread, step: 9 })
+      reads.track(read, response, 'loader-pay', 9)
+      await read
+
+      expect(unread).toEqual([{ url: response.url(), resourceType: 'script', status: 304, reason, document: 'loader-pay', step: 9 }])
+      expect(scripts).toEqual(before)
+      expect(text).not.toHaveBeenCalled()
+      expect(await reads.settle(10, { reading: 'reading', unanswered: 'unanswered' })).toEqual([])
+      expect(reads.unansweredRequests()).toEqual([])
+    })
+
+    it('keeps a late 304 pending until its handler has accounted for it, then removes unanswered evidence', async () => {
+      const reads = new PendingScriptReads()
+      const request = { resourceType: () => 'script', url: () => 'https://cdn.example.com/app.js', frame: () => null } as unknown as HTTPRequest
+      reads.trackRequest(request, 3, () => 'loader-pay')
+      const reasons = { reading: 'still being handled', unanswered: 'unanswered' }
+      await reads.settle(1, reasons)
+      expect(reads.unansweredRequests()).toEqual([{ url: request.url(), resourceType: 'script', document: 'loader-pay', step: 3, reason: 'unanswered' }])
+
+      const response = { ...scriptResponse(''), request: () => request, ok: () => false, status: () => 304 } as unknown as HTTPResponse
+      let release!: () => void
+      const read = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      reads.track(read, response, 'loader-pay', 4)
+      expect(await reads.settle(1, reasons)).toEqual([{ url: request.url(), resourceType: 'script', status: 304, document: 'loader-pay', step: 4, reason: reasons.reading }])
+
+      const scripts: ScriptInfo[] = []
+      const unread: UnreadScriptResponse[] = []
+      await scriptResponseHandler(response, scripts, 'loader-pay', { unread, step: 4, sealed: () => true })
+      release()
+      expect(await reads.settle(10, reasons)).toEqual([])
+      expect(reads.unansweredRequests()).toEqual([])
+      expect(scripts).toEqual([])
+      expect(unread).toEqual([{ url: request.url(), resourceType: 'script', status: 304, document: 'loader-pay', step: 4, reason }])
+    })
+
+    it('compares an unchanged cached 200 in each document', async () => {
+      const scripts: ScriptInfo[] = []
+      const unread: UnreadScriptResponse[] = []
+      const response = { ...scriptResponse('sdk'), fromCache: () => true } as unknown as HTTPResponse
+      for (const document of ['loader-cart', 'loader-pay']) await scriptResponseHandler(response, scripts, document, { unread, step: 9 })
+
+      expect(scripts).toEqual(['loader-cart', 'loader-pay'].map((document) => ({ source: { type: 'external', url: response.url(), content: 'sdk', frameReadings: { issuedTracked: false } }, hash: createSha256Hash('sdk'), document })))
+      expect(unread).toEqual([])
+    })
+
+    it('ignores a non-script 304', async () => {
+      const scripts: ScriptInfo[] = []
+      const unread: UnreadScriptResponse[] = []
+      const text = jest.fn()
+      const response = { ...scriptResponse(''), request: () => ({ resourceType: () => 'document' }), status: () => 304, ok: () => false, text } as unknown as HTTPResponse
+      await scriptResponseHandler(response, scripts, 'loader-pay', { unread, step: 9 })
+      expect(scripts).toEqual([])
+      expect(unread).toEqual([])
+      expect(text).not.toHaveBeenCalled()
+    })
+  })
+
   describe('a script whose body cannot be read', () => {
     let consoleError: jest.SpyInstance
     beforeEach(() => {
