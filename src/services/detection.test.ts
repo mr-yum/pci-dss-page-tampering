@@ -1873,6 +1873,7 @@ describe('DetectionService script accounting wiring', () => {
       onClose?: (emit: (event: string, ...args: unknown[]) => void) => void
       onNavigate?: (emit: (event: string, ...args: unknown[]) => void, page: Record<string, unknown>) => void
       closeFails?: boolean
+      onInlineScan?: (scan: number) => void
     } = {},
   ) {
     const handlers = new Map<string, Handler[]>()
@@ -1918,7 +1919,13 @@ describe('DetectionService script accounting wiring', () => {
     service.applyRealisticUserAgent = jest.fn().mockResolvedValue(undefined)
     service.navigateToTarget = jest.fn().mockImplementation(async () => options.onNavigate?.(emit, page))
     service.waitForInitialActionTarget = jest.fn().mockResolvedValue({ context: page })
-    service.getInlineScriptsSettled = jest.fn().mockResolvedValue({ inlineScripts: [], insertions: [] })
+    let scans = 0
+    service.getInlineScriptsSettled = jest.fn().mockImplementation(async () => {
+      options.onInlineScan?.(++scans)
+      // Let a read released by the hook settle while the scan is under way.
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      return { inlineScripts: [], insertions: [] }
+    })
     service.executeAction = jest.fn().mockImplementation(async () => options.onAction?.(emit, sessionEmit, page))
     return service.detectAttempt(workflowBrowser, workflowTarget)
   }
@@ -1984,6 +1991,33 @@ describe('DetectionService script accounting wiring', () => {
   })
 
   // Puppeteer never rejects a body read whose session disconnected.
+  // The scan after the drain is an await: a read the deadline already recorded
+  // as unread must not be compared as well if it completes during it.
+  it('seals the run before scanning again after the drain, so a read the deadline recorded is never also compared', async () => {
+    const request = scriptRequest('https://cdn.example.test/slow.js')
+    let release: (body: string) => void = () => undefined
+    const response = {
+      request: () => request,
+      ok: () => true,
+      status: () => 200,
+      url: () => 'https://cdn.example.test/slow.js',
+      headers: () => ({}),
+      text: () => new Promise<string>((resolve) => (release = resolve)),
+    }
+    const summary = await run({
+      onAction: (emit) => {
+        emit('request', request)
+        emit('response', response)
+      },
+      // Scan 1 follows the step; scan 2 follows the drain.
+      onInlineScan: (scan) => {
+        if (scan === 2) release('window.slow = 1')
+      },
+    })
+    expect(summary.scriptSummary.externalScripts).toEqual([])
+    expect(summary.scriptSummary.unreadScripts).toEqual([expect.objectContaining({ url: 'https://cdn.example.test/slow.js', status: 200 })])
+  })
+
   it('records a response that lands as the context closes, and whose read never settles, as unread', async () => {
     const request = scriptRequest('https://cdn.example.test/late.js')
     const response = {

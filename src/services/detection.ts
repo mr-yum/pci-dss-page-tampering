@@ -440,18 +440,22 @@ export class DetectionService implements IDetectionService {
         unreadScripts,
         target,
       )
-      // Code the drain let run (a module that arrived in it) can insert inline
-      // scripts after the last step's scan: scan once more before the seal.
-      const drainedInlineScripts = await this.detectNewInlineScripts(page, internalScripts, tracker, insertions)
-      drainedInlineScripts.forEach((script) => internalScripts.push(script))
       // The run is accounted for from here: a read that lands late is recorded
       // as unread rather than compared (UnreadScriptAccounting.sealed) — and a
       // response that finally answers a request reported unanswered takes it
       // off that list, so it is counted once, as unread. A read that fails a
       // second time as the context closes is the same gap, deduplicated by
       // recordUnreadScript. The arrays stay live rather than being copied, so
-      // a record made while the context closes is not lost.
+      // a record made while the context closes is not lost. Sealed before any
+      // further await, so a read the deadline already recorded as unread
+      // cannot also be compared if it completes during the scan below.
       scriptsSealed = true
+      // Code the drain let run (a module that arrived in it) can insert inline
+      // scripts after the last step's scan: scan once more. Inline scripts are
+      // read from the DOM, not from a response body, so the seal does not
+      // apply to them.
+      const drainedInlineScripts = await this.detectNewInlineScripts(page, internalScripts, tracker, insertions)
+      drainedInlineScripts.forEach((script) => internalScripts.push(script))
     } catch (e) {
       // Enhanced error logging for the main catch block
       if (e instanceof Error && e.name === 'TimeoutError') {
