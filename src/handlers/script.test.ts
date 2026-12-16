@@ -40,7 +40,7 @@ describe('scriptResponseHandler', () => {
     beforeEach(() => jest.spyOn(console, 'error').mockImplementation())
     afterEach(() => jest.restoreAllMocks())
 
-    const reason = 'HTTP 304 revalidated a cached script; its executed body was not verified'
+    const reason = 'HTTP 304 carried no script body, so any cached copy that ran was not verified'
 
     it.each([false, true])('records a 304 as unread in its own document (earlier 200: %s)', async (earlierBody) => {
       const scripts: ScriptInfo[] = []
@@ -108,6 +108,41 @@ describe('scriptResponseHandler', () => {
       expect(scripts).toEqual([])
       expect(unread).toEqual([])
       expect(text).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('an empty successful script body', () => {
+    beforeEach(() => {
+      jest.spyOn(console, 'error').mockImplementation()
+      jest.spyOn(console, 'log').mockImplementation()
+    })
+    afterEach(() => jest.restoreAllMocks())
+
+    it.each([
+      { length: '12', cached: false, unreadExpected: true },
+      { length: '0', cached: true, unreadExpected: true },
+      { length: undefined, cached: true, unreadExpected: true },
+      { length: '0', cached: false, unreadExpected: false },
+      { length: undefined, cached: false, unreadExpected: false },
+    ])('accounts for an empty body with content-length $length and cached $cached', async ({ length, cached, unreadExpected }) => {
+      const scripts: ScriptInfo[] = []
+      await scriptResponseHandler(scriptResponse('sdk'), scripts, 'loader-cart')
+      const before = structuredClone(scripts)
+      const unread: UnreadScriptResponse[] = []
+      const response = { ...scriptResponse(''), headers: () => (length === undefined ? {} : { 'content-length': length }), fromCache: () => cached } as unknown as HTTPResponse
+      await scriptResponseHandler(response, scripts, 'loader-pay', { unread, step: 9 })
+
+      expect(scripts).toEqual(before)
+      expect(unread).toEqual(
+        unreadExpected ? [{ url: response.url(), resourceType: 'script', status: 200, document: 'loader-pay', step: 9, reason: 'the script body read as empty despite a positive content-length or a cached response' }] : [],
+      )
+      if (unreadExpected) {
+        expect(console.error).toHaveBeenCalledWith(`Could not verify script https://cdn.example.com/app.js (HTTP 200, step 9, document loader-pay); it was not compared and is recorded as unread: ${unread[0]!.reason}`)
+        expect(console.log).not.toHaveBeenCalled()
+      } else {
+        expect(console.error).not.toHaveBeenCalled()
+        expect(console.log).toHaveBeenCalledWith('Script https://cdn.example.com/app.js (HTTP 200, step 9, document loader-pay) has an empty body; there is no script content to compare.')
+      }
     })
   })
 

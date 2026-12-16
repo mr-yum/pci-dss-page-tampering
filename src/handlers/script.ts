@@ -104,9 +104,12 @@ export type UnreadScriptAccounting = {
 /** Reason recorded for a body that was read only after the run had been accounted for. */
 export const SCRIPT_READ_LATE_REASON = 'the response body finished reading only after the workflow had been accounted for'
 
-export const SCRIPT_NOT_MODIFIED_REASON = 'HTTP 304 revalidated a cached script; its executed body was not verified'
+export const SCRIPT_NOT_MODIFIED_REASON = 'HTTP 304 carried no script body, so any cached copy that ran was not verified'
 
-/** Whether a script response must be compared or accounted for as unread. */
+/**
+ * Whether a script response must be compared or accounted for as unread.
+ * A cached redirect revalidated with 304 is also recorded as unread, failing secure.
+ */
 export function isMonitoredScriptResponse(response: HTTPResponse): boolean {
   return response.request().resourceType() === 'script' && (response.ok() || response.status() === 304)
 }
@@ -192,6 +195,17 @@ export async function scriptResponseHandler(
     const record: UnreadScriptResponse = { ...describeScriptResponse(response, document, step), reason: SCRIPT_READ_LATE_REASON }
     console.error(`Script ${redactUrl(record.url)} (HTTP ${record.status}, step ${step}, document ${document ?? 'unattributed'}) finished reading after the workflow was accounted for; it was not compared and is recorded as unread.`)
     recordUnreadScript(accounting.unread, record)
+    return
+  }
+
+  if (scriptContent === '') {
+    if (Number(response.headers()['content-length']) > 0 || response.fromCache()) {
+      const record: UnreadScriptResponse = { ...describeScriptResponse(response, document, step), reason: 'the script body read as empty despite a positive content-length or a cached response' }
+      console.error(`Could not verify script ${redactUrl(record.url)} (HTTP ${record.status}, step ${step}, document ${document ?? 'unattributed'}); it was not compared and is recorded as unread: ${record.reason}`)
+      if (accounting !== undefined) recordUnreadScript(accounting.unread, record)
+    } else {
+      console.log(`Script ${redactUrl(response.url())} (HTTP ${response.status()}, step ${step}, document ${document ?? 'unattributed'}) has an empty body; there is no script content to compare.`)
+    }
     return
   }
 
