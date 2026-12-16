@@ -80,6 +80,21 @@ const framedCheckoutPage = (frameOrigin: string): string => `<!doctype html><htm
 <button onclick="document.getElementById('card').remove()">Close card</button>
 </body></html>`
 
+// A module loader still at work as the workflow ends: the last step inserts the
+// loader, which inserts the next module only after it has run, and so on — the
+// shape of a payment provider's wallet frame loading its modules lazily. Between
+// two links nothing is outstanding; the wait at the end of the workflow used to
+// return in that gap and close the context under the next links.
+const CHAIN_SCRIPTS = ['/chain/loader.js', '/chain/module-1.js', '/chain/module-2.js']
+const insertAfter = (src: string, ms: number): string => `setTimeout(() => { const s = document.createElement('script'); s.src = '${src}'; document.body.appendChild(s) }, ${ms});`
+// The last link inserts an inline script: inserted after the last step's
+// inline scan, it is seen only by the scan that follows the drain.
+const WALLET_INLINE_ID = 'wallet-ready'
+const WALLET_READY = `const s = document.createElement('script'); s.id = '${WALLET_INLINE_ID}'; s.textContent = 'window.__walletReady = true;'; document.body.appendChild(s);`
+const chainPage = `<!doctype html><html><body><span>Card ready</span>
+<button onclick="const s = document.createElement('script'); s.src = '${CHAIN_SCRIPTS[0]}'; document.body.appendChild(s)">Load wallet</button>
+</body></html>`
+
 const script = (response: http.ServerResponse, url: string): void => {
   response.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }).end(`window.__loaded=(window.__loaded||[]).concat(${JSON.stringify(url)});`)
 }
@@ -116,6 +131,11 @@ const startServer = (): Promise<PageServer> =>
       }
       if (url === '/shop/not-modified') return response.writeHead(200, { 'content-type': 'text/html' }).end('<script src="/not-modified.js"></script><span>Card ready</span>')
       if (url === '/sdk.js' || LATE_SCRIPTS.includes(url) || url === FRAME_SDK || FRAME_LATE_SCRIPTS.includes(url)) return script(response, url)
+      if (url === '/shop/chain') return response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }).end(chainPage)
+      if (CHAIN_SCRIPTS.includes(url)) {
+        const next = CHAIN_SCRIPTS[CHAIN_SCRIPTS.indexOf(url) + 1]
+        return response.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }).end(next === undefined ? WALLET_READY : insertAfter(next, 300))
+      }
       if (url === '/shop/checkout') return response.writeHead(200, { 'content-type': 'text/html' }).end(checkoutPage)
       if (url === '/shop/framed-checkout') return response.writeHead(200, { 'content-type': 'text/html' }).end(framedCheckoutPage(`http://localhost:${(server.address() as AddressInfo).port}`))
       if (url === '/frame/card') return response.writeHead(200, { 'content-type': 'text/html' }).end(cardFrame)
@@ -150,7 +170,7 @@ const startServer = (): Promise<PageServer> =>
     server.listen(0, '127.0.0.1', () => resolve(Object.assign(server, { release, cacheRequests })))
   })
 
-type Scenario = 'navigation' | 'unanswered' | 'cross-site-frame' | 'removed-frame' | 'cache' | 'not-modified' | 'revalidation'
+type Scenario = 'navigation' | 'unanswered' | 'cross-site-frame' | 'removed-frame' | 'cache' | 'not-modified' | 'revalidation' | 'chain'
 
 const stepsFor = (scenario: Scenario): object[] => {
   if (scenario === 'cache' || scenario === 'not-modified' || scenario === 'revalidation')
@@ -159,6 +179,12 @@ const stepsFor = (scenario: Scenario): object[] => {
       { description: 'Card entry ready', paymentPage: true, waitFor: [{ type: 'span', identifier: 'Card ready' }], action: { type: 'escape', delay: 300 } },
     ]
 
+  if (scenario === 'chain')
+    return [
+      { description: 'Card entry ready', paymentPage: true, waitFor: [{ type: 'span', identifier: 'Card ready' }], action: { type: 'escape', delay: 300 } },
+      // The workflow ends as soon as the loader is inserted.
+      { description: 'Load wallet', waitFor: [{ type: 'button', identifier: 'Load wallet' }], action: { type: 'click' } },
+    ]
   if (scenario === 'removed-frame') {
     return [
       { description: 'Card entry ready', paymentPage: true, waitFor: [{ type: 'span', identifier: 'Card ready' }], action: { type: 'escape', delay: 300 } },
@@ -197,7 +223,7 @@ const createFixtureRepo = (base: string, scenario: Scenario): string => {
   fs.mkdirSync(path.join(repoPath, 'targets'))
   fs.mkdirSync(path.join(repoPath, 'workflows'))
   fs.writeFileSync(path.join(repoPath, 'workflows/pay.json'), JSON.stringify({ steps: stepsFor(scenario) }))
-  const checkoutUrl = `${base}${scenario === 'revalidation' ? '/shop/revalidation-cart' : scenario === 'cache' ? '/shop/cart' : scenario === 'not-modified' ? '/shop/not-modified' : scenario === 'cross-site-frame' || scenario === 'removed-frame' ? '/shop/framed-checkout' : '/shop/checkout'}`
+  const checkoutUrl = `${base}${scenario === 'revalidation' ? '/shop/revalidation-cart' : scenario === 'cache' ? '/shop/cart' : scenario === 'not-modified' ? '/shop/not-modified' : scenario === 'chain' ? '/shop/chain' : scenario === 'cross-site-frame' || scenario === 'removed-frame' ? '/shop/framed-checkout' : '/shop/checkout'}`
   const inventory = {
     target: {
       workflows: [
@@ -401,6 +427,38 @@ describe('a cross-site frame removed while one of its script requests is outstan
 
   it('does not spend the 15 s deadline on it, and finishes as a complete run that exits 0', () => {
     expect(run.output).not.toContain('no response had arrived 15s')
+    expect(run.report.run.status).toBe('complete')
+    expect(run.status).toBe(ExitCode.Success)
+  })
+})
+
+// Each link of the chain arrives 300 ms after the one before it ran, well
+// inside the quiet window the end-of-workflow wait now waits out. Without that
+// window (settle returning the moment nothing is outstanding) the modules are
+// cut off: never requested, or read as the context closes and recorded unread.
+describe('a chain of script loads still going as the workflow ends', () => {
+  jest.setTimeout(240_000)
+  let run: Run
+
+  beforeAll(async () => {
+    run = await runDetection('chain')
+  })
+  afterAll(() => stop(run))
+
+  it('waits the chain out and compares every link, on the payment page', () => {
+    const target = run.report.targets.find((candidate) => candidate.workflowId === 'pay')!
+    const external = { ...target, scripts: target.scripts.filter((row) => !row.name.startsWith('inline_script/')) }
+    expect(comparedPaths(external)).toEqual(CHAIN_SCRIPTS.map((script) => `${script}:payment:unknown`).sort())
+    expect(target.unreadScripts).toEqual([])
+    expect(target.unansweredRequests).toEqual([])
+  })
+
+  it('scans for inline scripts once more after the wait, so one the last link inserted is compared too', () => {
+    const target = run.report.targets.find((candidate) => candidate.workflowId === 'pay')!
+    expect(target.scripts.filter((row) => row.name === `inline_script/${WALLET_INLINE_ID}`).map((row) => `${row.scope ?? 'unscoped'}:${row.status}`)).toEqual(['payment:unknown'])
+  })
+
+  it('finishes as a complete run that exits 0', () => {
     expect(run.report.run.status).toBe('complete')
     expect(run.status).toBe(ExitCode.Success)
   })

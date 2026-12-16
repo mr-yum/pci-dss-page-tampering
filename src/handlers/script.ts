@@ -353,6 +353,11 @@ export class PendingScriptReads {
    */
   private readonly answeredLate = new Map<HTTPRequest, number>()
   private wake: (() => void) | undefined
+  /**
+   * When a tracked request or read last started or settled, for the quiet
+   * window `settle` waits out before it returns (see `settle`).
+   */
+  private lastActivity = Date.now()
 
   /** @param options.shimSourceUrl The attribution shim's `sourceURL`, so its frame is not read as a request's initiator (see `topCallFrameUrl`). */
   constructor(private readonly options: { shimSourceUrl?: string } = {}) {}
@@ -366,6 +371,7 @@ export class PendingScriptReads {
   trackRequest(request: HTTPRequest, step: number, documentOf: (request: HTTPRequest) => DocumentId | undefined): void {
     if (request.resourceType() !== 'script') return
     this.inFlight.set(request, { request, step, documentOf })
+    this.lastActivity = Date.now()
   }
 
   /**
@@ -376,7 +382,10 @@ export class PendingScriptReads {
    */
   requestSettled(request: HTTPRequest): void {
     this.detached.delete(request)
-    if (this.inFlight.delete(request)) this.wake?.()
+    if (this.inFlight.delete(request)) {
+      this.lastActivity = Date.now()
+      this.wake?.()
+    }
   }
 
   /**
@@ -437,7 +446,10 @@ export class PendingScriptReads {
       this.detached.set(request, detachment === undefined ? entry : { ...entry, detachment })
       moved = true
     }
-    if (moved) this.wake?.()
+    if (moved) {
+      this.lastActivity = Date.now()
+      this.wake?.()
+    }
   }
 
   track(read: Promise<void>, response: HTTPResponse, document: DocumentId | undefined, step: number): void {
@@ -464,6 +476,7 @@ export class PendingScriptReads {
       return
     }
     this.pending.set(read, { record: describeScriptResponse(response, document, step), request })
+    this.lastActivity = Date.now()
     // Registered on the read itself, before `settle` can register anything on
     // it, so a settled read is always gone from `pending` by the time `settle`
     // resumes. Only now does an unanswered request leave that list: until the
@@ -475,6 +488,7 @@ export class PendingScriptReads {
     const forget = (): void => {
       this.pending.delete(read)
       this.unanswered.delete(request)
+      this.lastActivity = Date.now()
       this.wake?.()
     }
     read.then(forget, forget)
@@ -490,12 +504,29 @@ export class PendingScriptReads {
    * start a read — while earlier reads are being awaited, and that read gets
    * the same chance to finish rather than being reported as stuck.
    *
+   * `quietMs` makes it return only once nothing has been tracked or settled
+   * for that long, still within `timeoutMs`. Without it, `settle` returns the
+   * instant nothing is outstanding, which in a chain of loads — a vendor's
+   * module loader reading one module, running it, then requesting the next —
+   * is the gap between two links: the run was sealed and the context closed
+   * in it, the next modules' bodies landed in a closing frame, and the run
+   * went red with `Network.getResponseBody: Target closed` (seen on a payment
+   * provider's wallet frame, whose lazy module loads straddled the end of the
+   * workflow). A quiet window only ever waits longer; it never records less.
+   *
    * `closedAtStep` is for the settle that follows the browser context
    * closing: a request still outstanding then was cut off with its frame, so
    * it records that step (the last one) and its frame's URL exactly as a
    * request whose frame the page removed does.
    */
-  async settle(timeoutMs: number, reasons: SettleReasons, closedAtStep?: number): Promise<UnreadScriptResponse[]> {
+  async settle(timeoutMs: number, reasons: SettleReasons, options: { closedAtStep?: number; quietMs?: number } = {}): Promise<UnreadScriptResponse[]> {
+    const { closedAtStep, quietMs = 0 } = options
+    // The window starts no earlier than the wait itself: a page quiet for a
+    // while before its last action would otherwise read as already quiet, and
+    // a chain that action starts (a vendor frame whose document is not a
+    // script request, a deferred insertion) would be cut off before its first
+    // link was requested.
+    const startedAt = Date.now()
     let timer: NodeJS.Timeout | undefined
     let expired = false
     const deadline = new Promise<void>((resolve) => {
@@ -504,11 +535,22 @@ export class PendingScriptReads {
         resolve()
       }, timeoutMs)
     })
-    while ((this.pending.size > 0 || this.inFlight.size > 0) && !expired) {
-      const woken = new Promise<void>((resolve) => {
-        this.wake = resolve
-      })
-      await Promise.race([woken, deadline])
+    while (!expired) {
+      if (this.pending.size > 0 || this.inFlight.size > 0) {
+        const woken = new Promise<void>((resolve) => {
+          this.wake = resolve
+        })
+        await Promise.race([woken, deadline])
+        continue
+      }
+      // Nothing outstanding: done once it has stayed that way for the quiet
+      // window. Anything tracked meanwhile moves lastActivity, and is waited
+      // for on the next pass.
+      const quietFor = Date.now() - Math.max(this.lastActivity, startedAt)
+      if (quietFor >= quietMs) break
+      let quietTimer: NodeJS.Timeout | undefined
+      await Promise.race([new Promise<void>((resolve) => (quietTimer = setTimeout(resolve, quietMs - quietFor))), deadline])
+      clearTimeout(quietTimer)
     }
     this.wake = undefined
     clearTimeout(timer)

@@ -291,6 +291,138 @@ describe('scriptResponseHandler', () => {
       expect(await settled).toEqual([])
     })
 
+    // A module loader reads one module, runs it, then requests the next: for a
+    // moment nothing is outstanding. Returning then sealed the run and closed
+    // the context under the next links, whose bodies went unread.
+    describe('with a quiet window', () => {
+      const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+      it('waits for the next link of a chain requested after everything had settled', async () => {
+        const reads = new PendingScriptReads()
+        const compared: ScriptInfo[] = []
+        const first = scriptResponse('first', 'https://cdn.example.com/loader.js')
+        reads.track(scriptResponseHandler(first, compared), first, 'loader-pay', 12)
+        const settling = reads.settle(5000, REASONS, { quietMs: 150 })
+        let settled = false
+        void settling.then(() => (settled = true))
+
+        // The loader's read has settled; the next module is requested after it ran.
+        await sleep(60)
+        const request = scriptRequest('https://cdn.example.com/module-1.js')
+        reads.trackRequest(request, 12, () => 'loader-pay')
+        await sleep(60)
+        expect(settled).toBe(false)
+        const next = { ...scriptResponse('next', 'https://cdn.example.com/module-1.js'), request: () => request } as unknown as HTTPResponse
+        reads.track(scriptResponseHandler(next, compared), next, 'loader-pay', 12)
+
+        expect(await settling).toEqual([])
+        expect(compared.map((script) => (script.source.type === 'external' ? script.source.url : undefined))).toEqual(['https://cdn.example.com/loader.js', 'https://cdn.example.com/module-1.js'])
+        expect(reads.unansweredRequests()).toEqual([])
+      })
+
+      it('returns once nothing has started or finished for the window, and not before', async () => {
+        const reads = new PendingScriptReads()
+        const started = Date.now()
+        expect(await reads.settle(5000, REASONS, { quietMs: 100 })).toEqual([])
+        expect(Date.now() - started).toBeGreaterThanOrEqual(90)
+        expect(Date.now() - started).toBeLessThan(1000)
+      })
+
+      /** Resolves to whether `settling` has settled after `ms`. */
+      const settledAfter = async (settling: Promise<unknown>, ms: number): Promise<boolean> => {
+        let settled = false
+        void settling.then(() => (settled = true))
+        await sleep(ms)
+        return settled
+      }
+
+      // A page quiet for a while before its last action must not read as
+      // already quiet: the chain that action starts has not been requested yet.
+      it('counts the window from the start of the wait, not from activity long before it', async () => {
+        const reads = new PendingScriptReads()
+        const earlier = scriptResponse('earlier', 'https://cdn.example.com/app.js')
+        reads.track(scriptResponseHandler(earlier, []), earlier, 'loader-pay', 3)
+        await sleep(300)
+        const settling = reads.settle(800, REASONS, { quietMs: 200 })
+        expect(await settledAfter(settling, 100)).toBe(false)
+        reads.trackRequest(scriptRequest('https://cdn.example.com/first-link.js'), 12, () => 'loader-pay')
+        await settling
+        expect(reads.unansweredRequests().map((listed) => listed.url)).toEqual(['https://cdn.example.com/first-link.js'])
+      })
+
+      // Each way a tracked request or read ends restarts the window: the next
+      // link is requested only after the previous one settled.
+      it('restarts the window when a read settles, however long it took', async () => {
+        const reads = new PendingScriptReads()
+        const slow = { ...scriptResponse('slow', 'https://cdn.example.com/loader.js'), text: () => sleep(300).then(() => 'slow') } as unknown as HTTPResponse
+        reads.track(scriptResponseHandler(slow, []), slow, 'loader-pay', 12)
+        const settling = reads.settle(800, REASONS, { quietMs: 200 })
+        expect(await settledAfter(settling, 400)).toBe(false)
+        reads.trackRequest(scriptRequest('https://cdn.example.com/module-1.js'), 12, () => 'loader-pay')
+        await settling
+        expect(reads.unansweredRequests().map((listed) => listed.url)).toEqual(['https://cdn.example.com/module-1.js'])
+      })
+
+      it('restarts the window when a request fails', async () => {
+        const reads = new PendingScriptReads()
+        const failing = scriptRequest('https://cdn.example.com/failing.js')
+        reads.trackRequest(failing, 12, () => 'loader-pay')
+        const settling = reads.settle(800, REASONS, { quietMs: 200 })
+        await sleep(300)
+        reads.requestSettled(failing)
+        expect(await settledAfter(settling, 100)).toBe(false)
+        reads.trackRequest(scriptRequest('https://cdn.example.com/retry.js'), 12, () => 'loader-pay')
+        await settling
+        expect(reads.unansweredRequests().map((listed) => listed.url)).toEqual(['https://cdn.example.com/retry.js'])
+      })
+
+      it("restarts the window when a request's frame detaches", async () => {
+        const reads = new PendingScriptReads()
+        const frame = { url: () => 'https://wallet.example/frame' } as unknown as Frame
+        reads.trackRequest(scriptRequest('https://cdn.example.com/in-frame.js', 'script', frame), 12, () => 'loader-pay')
+        const settling = reads.settle(800, REASONS, { quietMs: 200 })
+        await sleep(300)
+        reads.frameDetached(frame, 12)
+        expect(await settledAfter(settling, 100)).toBe(false)
+        reads.trackRequest(scriptRequest('https://cdn.example.com/next.js'), 12, () => 'loader-pay')
+        await settling
+        expect(
+          reads
+            .unansweredRequests()
+            .map((listed) => listed.url)
+            .sort(),
+        ).toEqual(['https://cdn.example.com/in-frame.js', 'https://cdn.example.com/next.js'])
+      })
+
+      it('lets the deadline cut a quiet wait short', async () => {
+        const reads = new PendingScriptReads()
+        const started = Date.now()
+        expect(await reads.settle(50, REASONS, { quietMs: 5000 })).toEqual([])
+        expect(Date.now() - started).toBeLessThan(1000)
+      })
+
+      // Without the window the same chain is cut off: the request arrives after
+      // settle has already returned. Pins that the window is what waits.
+      it('does not wait at all without one', async () => {
+        const reads = new PendingScriptReads()
+        const response = scriptResponse('first', 'https://cdn.example.com/loader.js')
+        reads.track(scriptResponseHandler(response, []), response, 'loader-pay', 12)
+        await sleep(10)
+        const started = Date.now()
+        await reads.settle(5000, REASONS)
+        expect(Date.now() - started).toBeLessThan(100)
+      })
+
+      it('is still bounded by the deadline, and a request outstanding then is listed as before', async () => {
+        const reads = new PendingScriptReads()
+        reads.trackRequest(scriptRequest('https://cdn.example.com/never.js'), 12, () => 'loader-pay')
+        const started = Date.now()
+        expect(await reads.settle(50, REASONS, { quietMs: 5000 })).toEqual([])
+        expect(Date.now() - started).toBeLessThan(1000)
+        expect(reads.unansweredRequests()).toMatchObject([{ url: 'https://cdn.example.com/never.js', reason: UNANSWERED }])
+      })
+    })
+
     // The initiator is read from the request itself, so the chain can name
     // who asked for a script that never came — through the same shim-frame
     // removal as an answered request.
@@ -599,7 +731,7 @@ describe('scriptResponseHandler', () => {
           const card = urlFrame('https://pay.example.test/card')
           const reads = new PendingScriptReads()
           reads.trackRequest(scriptRequest('https://pay.example.test/late.js', 'script', card), 5, () => undefined)
-          await reads.settle(10, { reading: READING, unanswered: 'no response had arrived when the browser context closed' }, 6)
+          await reads.settle(10, { reading: READING, unanswered: 'no response had arrived when the browser context closed' }, { closedAtStep: 6 })
           expect(reads.unansweredRequests()).toEqual([expect.objectContaining({ step: 5, detachedAtStep: 6, detachedFrameUrl: 'https://pay.example.test/card' })])
         })
 
@@ -618,7 +750,7 @@ describe('scriptResponseHandler', () => {
           const reads = new PendingScriptReads()
           reads.trackRequest(scriptRequest('https://pay.example.test/late.js', 'script', card), 2, () => undefined)
           reads.frameDetached(card)
-          await reads.settle(10, REASONS, 6)
+          await reads.settle(10, REASONS, { closedAtStep: 6 })
           const [listed] = reads.unansweredRequests()
           expect(listed).toMatchObject({ reason: SCRIPT_REQUEST_FRAME_DETACHED_REASON, step: 2 })
           expect(listed).not.toHaveProperty('detachedAtStep')
@@ -632,7 +764,7 @@ describe('scriptResponseHandler', () => {
           reads.trackRequest(scriptRequest('https://pay.example.test/late.js', 'script', card), 5, () => undefined)
           await reads.settle(10, REASONS)
           reads.frameDetached(card, 5)
-          await reads.settle(10, REASONS, 5)
+          await reads.settle(10, REASONS, { closedAtStep: 5 })
           const [listed] = reads.unansweredRequests()
           expect(listed).toMatchObject({ reason: UNANSWERED, step: 5 })
           expect(listed).not.toHaveProperty('detachedAtStep')
@@ -645,7 +777,7 @@ describe('scriptResponseHandler', () => {
           const reads = new PendingScriptReads()
           reads.trackRequest(scriptRequest('https://pay.example.test/late.js', 'script', card), 2, () => undefined)
           reads.frameDetached(card, 3)
-          await reads.settle(10, REASONS, 6)
+          await reads.settle(10, REASONS, { closedAtStep: 6 })
           expect(reads.unansweredRequests()).toEqual([expect.objectContaining({ step: 2, detachedAtStep: 3 })])
         })
       })
